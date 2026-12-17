@@ -143,8 +143,20 @@ def _test_group(buffer_class, group, device):
     combined, combined_weights, _ = buffer.combine(empty_x, empty_handle, empty_weights)
     assert torch.count_nonzero(combined).item() == torch.count_nonzero(combined_weights).item() == 0
 
+    if fused:
+        # A saved handle owns its route even after dispatch replaced the implicit cache.
+        with patch.object(buffer, '_build_dispatch_layout', side_effect=AssertionError('unexpected layout rebuild')):
+            replay_x, _, _, replay_handle, _ = buffer.dispatch(x, handle=handle, do_expand=True)
+        assert replay_handle is handle
+        assert torch.equal(replay_x, saved)
+
     if rank:
         x, routes, weights = x[:0], routes[:0], weights[:0]
+    expanded, _, received_weights, sparse_handle, _ = buffer.dispatch(x, routes, weights, **options)
+    back, back_weights, _ = buffer.combine(expanded, sparse_handle, received_weights, use_fp32_output=True)
+    assert back.shape == x.shape and back.dtype == torch.float32
+    assert torch.equal(back_weights, weights)
+
     fallback_options = options
     if hasattr(buffer, 'num_expanded_max'):
         fallback_options = dict(options, expert_alignment=buffer.num_expanded_max + 1)

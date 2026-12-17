@@ -8,13 +8,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import deep_ep
-from deep_ep.utils.envs import init_dist, init_seed
-from deep_ep.utils.gate import get_unbalanced_scores
-from deep_ep.utils.refs import combine as ref_combine
-from deep_ep.utils.refs import dispatch as ref_dispatch
-from deep_ep.utils.refs import generate_pre_combine_data
-
 
 def measure(fn, args, group, device):
     for _ in range(args.warmups):
@@ -40,6 +33,8 @@ def measure(fn, args, group, device):
 
 
 def run_rank(local_rank: int, num_ranks: int, args: argparse.Namespace) -> None:
+    from deep_ep.utils.envs import init_dist, init_seed
+
     if 'LOCAL_RANK' in os.environ:
         device = torch.device(f'npu:{local_rank}')
         torch.npu.set_device(device)
@@ -60,6 +55,13 @@ def run_rank(local_rank: int, num_ranks: int, args: argparse.Namespace) -> None:
 
 
 def run_case(rank, num_ranks, group, args):
+    import deep_ep
+    from deep_ep.buffers.ep_a3_fused import EPBufferA3Fused
+    from deep_ep.utils.gate import get_unbalanced_scores
+    from deep_ep.utils.refs import combine as ref_combine
+    from deep_ep.utils.refs import dispatch as ref_dispatch
+    from deep_ep.utils.refs import generate_pre_combine_data
+
     num_max_tokens_per_rank = args.num_tokens
     num_tokens = max(1, args.num_tokens - rank)
     num_topk, num_experts, hidden = args.num_topk, args.num_experts, args.hidden
@@ -93,7 +95,7 @@ def run_case(rank, num_ranks, group, args):
     torch.npu.synchronize()
 
     num_recv_tokens = int(handle.psum_num_recv_tokens_per_rank[-1].item())
-    requested_fused = os.environ['DEEP_EP_PORT_A3'] in ('fused', 'shmem')
+    requested_fused = isinstance(buffer, EPBufferA3Fused)
     fallback = requested_fused and hasattr(handle, '_a3_hccl_plan')
     if fallback and args.require_shmem:
         buffer.destroy()
@@ -236,14 +238,18 @@ if __name__ == '__main__':
     parser.add_argument('--flush-l2', action='store_true', help='zero an 8 GB buffer before each timed sample')
     parser.add_argument('--bias', action='store_true', help='measure combine with a BF16 bias')
     cfg = parser.parse_args()
+    world_size = int(os.environ['WORLD_SIZE']) if 'LOCAL_RANK' in os.environ else cfg.num_processes
     if (min(cfg.num_processes, cfg.num_tokens, cfg.hidden, cfg.num_topk, cfg.num_experts,
-            cfg.expert_alignment, cfg.iters) <= 0 or cfg.warmups < 0
-            or cfg.num_experts % cfg.num_processes or cfg.num_topk > cfg.num_experts):
+            cfg.expert_alignment, cfg.iters, world_size) <= 0 or cfg.warmups < 0
+            or cfg.num_experts % world_size or cfg.num_topk > cfg.num_experts):
         parser.error('invalid shape, expert partition, warmups or iterations')
     if any(tokens <= 0 for tokens in cfg.token_sweep or []) or any(
             not math.isfinite(ratio) or ratio < 1 for ratio in cfg.ratio_sweep or [cfg.unbalanced_ratio]):
         parser.error('token capacities must be positive and routing ratios must be finite and >= 1')
-    use_shmem = os.environ.setdefault('DEEP_EP_PORT_A3', '1').strip().lower() in ('fused', 'shmem')
+    backend = os.environ.setdefault('DEEP_EP_PORT_A3', 'hccl').strip().lower()
+    use_shmem = backend in ('fused', 'shmem')
+    if backend not in ('1', 'hccl', 'shmem', 'fused'):
+        parser.error('DEEP_EP_PORT_A3 must select hccl or fused for this benchmark')
     if cfg.require_shmem and not use_shmem:
         parser.error('--require-shmem requires the fused backend')
     if cfg.msprof and not use_shmem:

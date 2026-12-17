@@ -1,5 +1,6 @@
 """Ascend 910C expanded EP using SHMEM MTE and an Ascend C AIV epilogue."""
 
+import math
 import os
 import socket
 import time
@@ -14,10 +15,11 @@ import torch.distributed as dist
 import deep_ep._C as _C
 from .allocator import BufferAllocator
 from .ep import EPBuffer, EPHandle
-from .ep_a3 import EPBufferA3, _align
+from .ep_a3 import EPBufferA3
+from ..utils.math import align
 
 
-@dataclass
+@dataclass(frozen=True)
 class _DispatchLayout:
     plan: torch.Tensor
     tokens: torch.Tensor
@@ -28,6 +30,15 @@ class _DispatchLayout:
     aligned_counts: list[int]
     expert_ends: torch.Tensor
     remote_slots: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _RouteCache:
+    topk_idx: torch.Tensor
+    key: tuple[int, int, int]
+    layout: _DispatchLayout
+    metadata: torch.Tensor
+    psum_rank: torch.Tensor
 
 
 class _Profile:
@@ -89,10 +100,11 @@ class EPBufferA3Fused(EPBufferA3):
         self.heap_bytes = int(os.environ.get('DEEP_EP_A3_SHMEM_BYTES', str(2 * 1024**3)))
         max_cores = int(_C.get_num_vec_cores())
         self._num_cores = int(os.environ.get('DEEP_EP_A3_NUM_CORES', '0')) or max_cores
-        if max_local_experts <= 0 or alignment <= 0 or slack <= 0 or not 1 <= self._num_cores <= max_cores:
+        if (max_local_experts <= 0 or alignment <= 0 or not math.isfinite(slack) or slack <= 0
+                or not 1 <= self._num_cores <= max_cores):
             raise ValueError('Invalid A3 heap sizing or AIV core count')
 
-        self.num_expanded_max = _align(int(tmax * topk * slack) + max_local_experts * (alignment - 1), alignment)
+        self.num_expanded_max = align(int(tmax * topk * slack) + max_local_experts * (alignment - 1), alignment)
         self.row_bytes = hidden * 2
         self.table_rows = self.ranks * tmax
         self.record_bytes = 3 * 4
@@ -123,11 +135,11 @@ class EPBufferA3Fused(EPBufferA3):
         if self._stream_pre_barrier and not self._stream_barrier:
             raise ValueError('Stream pre-barrier requires DEEP_EP_A3_STREAM_BARRIER=1')
         self._settle_timeout = float(os.environ.get('DEEP_EP_A3_SETTLE_TIMEOUT', '10'))
-        if not np.isfinite(self._settle_timeout) or self._settle_timeout < 0:
+        if not math.isfinite(self._settle_timeout) or self._settle_timeout < 0:
             raise ValueError('A3 settle timeout must be finite and nonnegative')
 
-        self.y_off = _align(self.num_expanded_max * self.row_bytes, 32)
-        self.records_off = _align(self.y_off + tmax * topk * self.row_bytes, 32)
+        self.y_off = align(self.num_expanded_max * self.row_bytes, 32)
+        self.records_off = align(self.y_off + tmax * topk * self.row_bytes, 32)
         record_rows = max(self.num_expanded_max, tmax * topk)
         total = self.records_off + record_rows * self.record_bytes
         if total > self.heap_bytes:
@@ -194,13 +206,13 @@ class EPBufferA3Fused(EPBufferA3):
         totals = counts_all.sum(axis=0, dtype=np.int64)
         starts = np.zeros_like(totals)
         for expert in range(1, totals.shape[1]):
-            starts[:, expert] = _align(starts[:, expert - 1] + totals[:, expert - 1], expert_alignment)
+            starts[:, expert] = align(starts[:, expert - 1] + totals[:, expert - 1], expert_alignment)
         ends = starts + totals
         # Input order is [source, destination, expert]. Within each expert, preceding
         # sources occupy the first slots in ascending process-group rank order.
         preceding = counts_all.cumsum(axis=0, dtype=np.int64) - counts_all
         offsets = starts[:, None, :] + preceding.transpose(1, 0, 2)
-        return starts, offsets, _align(int(ends.max()), expert_alignment), ends
+        return starts, offsets, align(int(ends.max()), expert_alignment), ends
 
     def _check_device(self, x):
         if x.device != self.payload.device or torch.npu.current_device() != self._device:
@@ -288,9 +300,9 @@ class EPBufferA3Fused(EPBufferA3):
                 remote_slots[tokens[chosen], ks[chosen]] = dst_rows[chosen].to(torch.int32)
 
         my_counts = counts_all[:, self.rank, :].sum(axis=0)
-        return _DispatchLayout(plan, tokens, weights, _align(int(ends[self.rank].max()), alignment),
+        return _DispatchLayout(plan, tokens, weights, align(int(ends[self.rank].max()), alignment),
                                int(my_counts.sum()), torch.tensor(my_counts, dtype=torch.int32, device=device),
-                               [_align(int(count), alignment) for count in my_counts],
+                               [align(int(count), alignment) for count in my_counts],
                                torch.tensor(ends[self.rank], dtype=torch.int32, device=device), remote_slots)
 
     def _dispatch_rows(self, records, expected_rows):
@@ -350,21 +362,24 @@ class EPBufferA3Fused(EPBufferA3):
 
         profile = _Profile(self.rank)
         profile.mark('start')
-        cache_key = (None if topk_idx.is_inference() else topk_idx._version, num_experts, alignment)
-        cached = self._route_cache
-        if self._route_cache_enabled:
-            same_route = (cached is not None and cached[0] is topk_idx and cached[1] == cache_key
-                          and (handle is not None or not topk_idx.is_inference()))
-            # The layout depends on every sender. All peers must rebuild if any peer misses.
+        layout = handle._a3_shmem_layout if handle is not None else None
+        cached = None
+        cache_key = None
+        if layout is None and self._route_cache_enabled:
+            if not topk_idx.is_inference():
+                cache_key = (topk_idx._version, num_experts, alignment)
+            last_route = self._route_cache
+            same_route = (cache_key is not None and last_route is not None
+                          and last_route.topk_idx is topk_idx and last_route.key == cache_key)
+            # Implicit reuse needs group agreement because the layout depends on every sender.
             hit = torch.full((1,), int(same_route), dtype=torch.int32, device=x.device)
             dist.all_reduce(hit, op=dist.ReduceOp.MIN, group=self.group)
-            if not hit.item():
-                cached = None
-        if cached is None:
+            if hit.item():
+                cached = last_route
+                layout = cached.layout
+        if layout is None:
             layout = self._build_dispatch_layout(topk_idx, num_experts, alignment)
             if layout is None:
-                if handle is not None:
-                    raise RuntimeError('A cached SHMEM layout no longer fits its symmetric workspace')
                 return super().dispatch(
                     x=x, topk_idx=topk_idx, topk_weights=topk_weights,
                     cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
@@ -372,8 +387,6 @@ class EPBufferA3Fused(EPBufferA3):
                     num_sms=num_sms, async_with_compute_stream=async_with_compute_stream,
                     do_cpu_sync=do_cpu_sync, do_expand=True, do_zero_padding=do_zero_padding,
                     defer_epilogue=defer_epilogue)
-        else:
-            _, _, layout, metadata, psum_rank = cached
         profile.mark('layout')
 
         self.payload[:layout.expanded_rows].zero_()
@@ -390,11 +403,13 @@ class EPBufferA3Fused(EPBufferA3):
 
         rec = self.records[:layout.expanded_rows]
         rows = self._dispatch_rows(rec, layout.expected_rows)
-        if cached is None:
-            metadata, psum_rank = self._dispatch_metadata(rec, rows, num_topk)
-            if self._route_cache_enabled:
-                self._route_cache = (topk_idx, cache_key, layout, metadata, psum_rank)
         if handle is None:
+            if cached is None:
+                metadata, psum_rank = self._dispatch_metadata(rec, rows, num_topk)
+                if cache_key is not None:
+                    self._route_cache = _RouteCache(topk_idx, cache_key, layout, metadata, psum_rank)
+            else:
+                metadata, psum_rank = cached.metadata, cached.psum_rank
             num_recv_tokens = metadata.size(0) if do_cpu_sync else self.table_rows
             handle_metadata = metadata.clone()
             if num_recv_tokens > metadata.size(0):
@@ -405,6 +420,7 @@ class EPBufferA3Fused(EPBufferA3):
                               psum_rank.clone(), layout.expert_ends.clone(), layout.expert_counts.clone(),
                               handle_metadata, layout.remote_slots.clone(), layout.remote_slots.clone())
             handle._a3_owner = self._handle_owner
+            handle._a3_shmem_layout = layout
 
         expanded_weights = None
         if topk_weights is not None:
@@ -511,7 +527,8 @@ class EPBufferA3Fused(EPBufferA3):
 
         def epilogue():
             if not num_tokens:
-                return y_full.new_empty((0, self.hidden)), w_full
+                dtype = torch.float32 if use_fp32_output else y_full.dtype
+                return y_full.new_empty((0, self.hidden), dtype=dtype), w_full
             bias_sum = self._combine_bias(bias_0, bias_1)
             owners = topk_idx // num_local_experts
             if (not use_fp32_output and bias_sum is None

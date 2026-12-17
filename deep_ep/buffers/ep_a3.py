@@ -10,10 +10,7 @@ from .allocator import BufferAllocator
 from .base import BufferBase
 from .ep import EPBuffer, EPHandle
 from ..utils.event import EventOverlap
-
-
-def _align(value: int, alignment: int) -> int:
-    return (value + alignment - 1) // alignment * alignment
+from ..utils.math import align
 
 
 class _AllToAll:
@@ -118,14 +115,14 @@ class EPBufferA3(BufferBase):
         self.lb_storage = None
 
     def get_error_status(self):
+        self._wait(None)
         return None
 
     def get_recoverable_error_status(self):
-        return None
+        return self.get_error_status()
 
     def clear_error_status(self) -> None:
-        if self._destroyed:
-            raise RuntimeError('A3 EP buffer has been destroyed')
+        self._wait(None)
 
     def reset(self) -> None:
         self.barrier(wait_comm_stream=True, with_cpu_sync=True)
@@ -263,11 +260,8 @@ class EPBufferA3(BufferBase):
         transformed_src_indices = (
             (src_indices + torch.arange(0, num_tokens, device=data.device).unsqueeze(-1) * num_topk).flatten())
         data = data.reshape(-1, hidden)[transformed_src_indices].view(num_tokens, num_topk, hidden)
-        # The accumulation order (fp32, sequential in sorted k) is what has to stay
-        # bit-identical; how the run ends are scattered does not. Applying the mask with
-        # `torch.where` over the whole row block rather than two `nonzero` + advanced-index
-        # writes per step removes 16 device-to-host round trips from an 8-step loop, which
-        # measured 12.9 ms of the 25 ms combine.
+        # Accumulate each group in sorted slot order and write its BF16 sum to the
+        # final slot. A dense mask avoids synchronizing to read back index counts.
         accum = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=data.device)
         zero_f32 = torch.zeros((), dtype=torch.float32, device=data.device)
         zero_row = torch.zeros((1, 1), dtype=data.dtype, device=data.device)
@@ -278,9 +272,6 @@ class EPBufferA3(BufferBase):
                 data[:, i, :] = accum.to(data.dtype)
                 break
             is_break = (group_id[:, i] != group_id[:, i + 1]).unsqueeze(-1)
-            # `add_` with the bf16 operand: same fp32 accumulation order, but the cast
-            # happens in the kernel instead of materialising a [num_tokens, hidden]
-            # fp32 temporary per step (measured 8.9 -> 8.1 ms for the whole reduce).
             accum.add_(data[:, i, :])
             data[:, i, :] = torch.where(is_break, accum.to(data.dtype), zero_row)
             accum = torch.where(is_break, zero_f32, accum)
@@ -291,18 +282,13 @@ class EPBufferA3(BufferBase):
     @staticmethod
     def _ordered_accumulate(data: torch.Tensor, initial_value: Optional[torch.Tensor] = None,
                             use_fp32_output: bool = False) -> torch.Tensor:
-        """Bit-identical copy of `deep_ep.utils.refs.ordered_accumulate`."""
+        """Accumulate in slot order and round only when BF16 output is requested."""
         num_topk = data.shape[1]
         if initial_value is None:
             result = torch.zeros((data.shape[0], data.shape[2]), dtype=torch.float32, device=data.device)
         else:
             result = initial_value.clone()
         for i in range(num_topk):
-            # `add_` with the bf16 slice keeps the fp32 summation order but drops the
-            # per-step fp32 temporary (measured 3.26 -> 2.32 ms). `torch.sum(dim=1,
-            # dtype=float32)` is faster still (1.94 ms) and matched bitwise on the
-            # benchmark shape, but it cannot take the bias as a starting value and its
-            # internal reduction order is not ours to fix, so it is not used.
             result.add_(data[:, i, :])
         return result if use_fp32_output else result.to(data.dtype)
 
@@ -384,7 +370,7 @@ class EPBufferA3(BufferBase):
         for count in counts.tolist():
             starts.append(expanded_rows)
             ends.append(expanded_rows + count)
-            counts_list.append(_align(count, alignment))
+            counts_list.append(align(count, alignment))
             expanded_rows += counts_list[-1]
 
         recv_order = torch.argsort(recv_experts.float(), stable=True)
@@ -448,7 +434,8 @@ class EPBufferA3(BufferBase):
         self._check_combine_inputs(x, handle, topk_weights)
         exchange, send_pairs, recv_slots = handle._a3_hccl_plan
         exchange = exchange.reverse()
-        num_tokens, num_topk = handle.topk_idx.shape
+        topk_idx = handle.topk_idx
+        num_tokens, num_topk = topk_idx.shape
         hidden = x.size(1)
         payload = exchange.exchange(x.index_select(0, recv_slots))
         received_weights = None
@@ -467,14 +454,15 @@ class EPBufferA3(BufferBase):
                     weights.index_copy_(0, send_pairs, received_weights)
                 weights = weights.view(num_tokens, num_topk)
             if not num_tokens:
-                return y.view(0, hidden), weights
+                dtype = torch.float32 if use_fp32_output else payload.dtype
+                return payload.new_empty((0, hidden), dtype=dtype), weights
             bias_sum = self._combine_bias(bias_0, bias_1)
             owners = handle.topk_idx // (handle.num_experts // self.num_ranks)
             grouped = self._grouped_reduce(y.view(num_tokens, num_topk, hidden), owners)
             return self._ordered_accumulate(grouped, bias_sum, use_fp32_output), weights
 
         return self._finish(epilogue, async_with_compute_stream, defer_epilogue,
-                            (payload, received_weights, send_pairs, handle.topk_idx, bias_0, bias_1))
+                            (payload, received_weights, send_pairs, topk_idx, bias_0, bias_1))
 
     @staticmethod
     def _check_combine_inputs(x, handle, weights):
