@@ -1,9 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include <pybind11/pybind11.h>
 
@@ -74,7 +77,20 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([]() { return std::make_shared
 inline void init_jit(const std::string& library_root_path) {
     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
     const auto include_dir = library_root / "include";
-    const deep_jit::Config config(library_root, "EP", {}, {include_dir}, {"deep_ep/"});
+    std::vector<std::filesystem::path> include_dirs = {include_dir};
+    if (const auto* extra = std::getenv("DEEP_EP_A3_SHMEM_INCLUDES"); extra != nullptr) {
+        std::stringstream stream(extra);
+        std::string path;
+        while (std::getline(stream, path, ':'))
+            if (not path.empty())
+                include_dirs.emplace_back(std::filesystem::absolute(path).lexically_normal());
+    } else if (const auto* root = std::getenv("DEEP_EP_A3_SHMEM_ROOT"); root != nullptr) {
+        const auto shmem_root = std::filesystem::absolute(root).lexically_normal();
+        for (const auto* path : {"include", "src/device", "src"})
+            if (std::filesystem::is_directory(shmem_root / path))
+                include_dirs.emplace_back(shmem_root / path);
+    }
+    const deep_jit::Config config(library_root, "EP", {}, include_dirs, {"deep_ep/"});
 
     jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>([config] {
         return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(config);

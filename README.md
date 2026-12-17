@@ -31,9 +31,17 @@ Bandwidth ranges cover all ranks, using timings that include issue and drain but
 - Python 3.10 or newer, a matching PyTorch/`torch_npu` installation, and NumPy for the tests.
 - A C++20 compiler and standard library supporting `std::format`.
 
-The validated stack is Ascend 950DT, CANN 9.2.0, Python 3.12, PyTorch 2.13.0+cpu and torch_npu 2.13.0rc1, with the PoC HDK configuration described below. Kernel support on other Ascend generations or CANN versions has not been established by these measurements.
+The performance stack above is Ascend 950DT, CANN 9.2.0, Python 3.12, PyTorch 2.13.0+cpu and torch_npu 2.13.0rc1, with the PoC HDK configuration described below.
 
 Installation builds the host extension; device kernels are compiled on first use. Keep the CANN toolkit and Bisheng available at runtime. Set `ASCEND_HOME_PATH` to the active CANN installation, or use `ASCEND_TOOLKIT_HOME`.
+
+### Ascend 910C (A3) expert parallelism
+
+Set `DEEP_EP_PORT_A3=hccl` before importing `deep_ep` to use the BF16 HCCL AlltoAllV correctness backend. It supports expanded dispatch/combine, cached dispatch, reverse communication, expert weight prefetch and redundant-expert FP32 gradient reduction. Set `DEEP_EP_PORT_A3=fused` to use the single-node SHMEM and Ascend C data plane. The fused backend falls back collectively to HCCL when a route exceeds its symmetric workspace capacity.
+
+Build against CANN 9.1 with `DEEP_EP_PORT_CANN91=1`. For the fused backend, also set `DEEP_EP_A3_SHMEM_ROOT` to the matching A3 SHMEM installation during build and execution. The full deployment, correctness and benchmark procedure is documented in [the 910C adaptation and validation guide](docs/deepep_ascend_910c_port_report.md).
+
+The validated A3 scope is BF16 expert parallelism. FP8, cross-node SHMEM, PP, Bucket and Engram require separate adaptation.
 
 ### Recommended HDK and firmware
 

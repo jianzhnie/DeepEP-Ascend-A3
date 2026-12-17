@@ -98,8 +98,12 @@ if __name__ == '__main__':
     ascend_home = get_ascend_home()
     torch_npu_dir = os.path.dirname(torch_npu.__file__)
     package_dir = Path(current_dir) / 'deep_ep'
+    port_cann91 = os.environ.get('DEEP_EP_PORT_CANN91', '').strip() not in ('', '0')
+    a3_shmem_root = os.environ.get('DEEP_EP_A3_SHMEM_ROOT')
 
-    sources = ['csrc/python_api.cpp', 'csrc/comm/topology.cpp']
+    sources = ['csrc/python_api.cpp']
+    if not port_cann91:
+        sources.append('csrc/comm/topology.cpp')
 
     cxx_flags = [
         '-O3', '-g1', '-fPIC', '-std=c++20',
@@ -122,12 +126,25 @@ if __name__ == '__main__':
         f'{torch_npu_dir}/include/third_party/acl/inc',
     ] + torch_include_paths()
 
+    if port_cann91:
+        cxx_flags.append('-DDEEP_EP_PORT_CANN91')
+        include_dirs.append(f'{current_dir}/third-party/port_deps')
+
     library_dirs = [
         f'{ascend_home}/lib64',
         f'{torch_npu_dir}/lib',
     ] + torch_library_paths()
 
-    libraries = ['ascendcl', 'hcomm', 'torch_npu', 'topoaddrinfo']
+    libraries = ['ascendcl', 'torch_npu']
+    if not port_cann91:
+        libraries.extend(['hcomm', 'topoaddrinfo'])
+    if a3_shmem_root:
+        shmem_include = Path(a3_shmem_root).resolve() / 'include'
+        if not (shmem_include / 'shmem.h').is_file():
+            raise RuntimeError(f'SHMEM header shmem.h is missing in {shmem_include}')
+        include_dirs.append(str(shmem_include))
+        cxx_flags.append('-DDEEP_EP_A3_SHMEM')
+        libraries.append('dl')
     extra_link_args = [
         f'-Wl,-rpath,{ascend_home}/lib64',
         '-Wl,-Bsymbolic-functions',
