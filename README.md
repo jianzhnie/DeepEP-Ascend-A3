@@ -1,6 +1,6 @@
 # DeepEP-Ascend · 910C（A3）适配版
 
-本仓库基于 DeepEP-Ascend V1.1，提供昇腾 910C（A3）的 BF16 专家并行通信，包含 HCCL 和单节点 SHMEM 后端、benchmark 和验证文档。[910C 构建、测试与性能数据](docs/deepep_ascend_910c_port_report.md)
+本仓库基于 DeepEP-Ascend V1.1，提供昇腾 910C（A3）的 BF16 HCCL 和单节点 SHMEM 专家并行通信。[910C 构建](docs/deepep_ascend_910c_port_report.md#构建) · [benchmark 复现与结果](docs/deepep_ascend_910c_port_report.md#性能复现与解读)
 
 **（中文介绍）**[DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend) 是面向华为昇腾 NPU 的高性能机器学习训练与推理通信库，提供 MoE dispatch/combine 的专家并行（EP）all-to-all，支持 FP8 dispatch 和延迟 epilogue。此外还提供流水线并行（PP）、面向上下文并行和数据并行（CP/DP）的 Bucket 集合通信，以及 Engram 远端内存访问等通信原语（开发中）。其公开 buffer API 与 NVIDIA 版 [DeepEP](https://github.com/deepseek-ai/DeepEP) 对齐。Ascend C 内核使用 HCOMM、UBMEM 和 URMA 完成通信，并通过 [DeepJIT](https://github.com/deepseek-ai/DeepJIT) 在运行时编译。
 

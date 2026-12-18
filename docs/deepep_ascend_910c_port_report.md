@@ -15,11 +15,13 @@ BF16 专家并行支持 expanded dispatch、combine、Cached Dispatch 和反向�
 
 ## 构建
 
-2026-12-17 的验证使用每节点 8 张 Ascend 910C，容器为 `hyper-parallel-cann9.1-env`，软件栈为 CANN 9.1.0、Python 3.12.13、PyTorch 2.14.0+cpu 和 torch_npu 2.14.0。以下命令从仓库根目录运行。
+2026-12-17 的验证使用每节点 8 张 Ascend 910C，容器为 `hyper-parallel-cann9.1-env`，软件栈为 CANN 9.1.0、Python 3.12.13、PyTorch 2.14.0+cpu 和 torch_npu 2.14.0。先克隆 A3 仓库，再在仓库根目录执行构建和测试命令。
 
 ### 公共环境
 
 ```bash
+git clone https://github.com/jianzhnie/DeepEP-Ascend-A3.git
+cd DeepEP-Ascend-A3
 git submodule update --init third-party/deep_jit
 source /usr/local/Ascend/cann-9.1.0/set_env.sh
 export DEEP_EP_PORT_CANN91=1
