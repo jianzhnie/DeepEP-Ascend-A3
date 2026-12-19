@@ -2,14 +2,23 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <deep_ep/common/compiled.hpp>
+
+#ifndef DEEP_EP_PORT_CANN91
 #include "buffers/base.hpp"
 #include "buffers/bucket.hpp"
 #include "buffers/engram.hpp"
 #include "buffers/ep.hpp"
 #include "buffers/pp.hpp"
 #include "comm/api.hpp"
+#else
+#include "kernels/a3/window_receive.hpp"
+#endif
 #include "runtime/jit.hpp"
 #include "utils/event.hpp"
+#ifdef DEEP_EP_A3_SHMEM
+#include "port/a3_api.hpp"
+#endif
 
 #ifndef TORCH_EXTENSION_NAME
 #define TORCH_EXTENSION_NAME _C
@@ -23,10 +32,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     config::register_apis(m);
     m.attr("topk_idx_t") = py::cast(torch::kInt64);
 
+#ifdef DEEP_EP_PORT_CANN91
+    m.attr("a3_window_max_routes") = a3::window_receive::kMaxRoutes;
+    m.def("a3_window_receive", &a3::launch_window_receive);
+    // SGL also registers deep_ep::EventHandle, with a different implementation.
+    py::class_<EventHandle>(m, "EventHandle", py::module_local())
+#else
     py::class_<EventHandle>(m, "EventHandle")
+#endif
         .def(py::init<>())
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
+#ifndef DEEP_EP_PORT_CANN91
     comm::register_apis(m);
     base::register_apis(m);
 
@@ -70,6 +87,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("ring_send_recv", &BucketBuffer::ring_send_recv);
 
     m.def("calculate_ep_buffer_size", &EPBuffer::calculate_buffer_size);
+#endif
+#ifdef DEEP_EP_A3_SHMEM
+    a3::register_apis(m);
+#endif
     m.def("get_num_allocation_alignment", []() {
         return kNumAllocationAlignmentBytes;
     });

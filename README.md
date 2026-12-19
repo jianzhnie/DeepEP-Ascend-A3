@@ -1,4 +1,6 @@
-# DeepEP-Ascend
+# DeepEP-Ascend · 910C（A3）适配版
+
+本仓库基于 DeepEP-Ascend V1.1，提供昇腾 910C（A3）的 BF16 HCCL 和单节点 SHMEM 专家并行通信。[910C 构建](docs/deepep_ascend_910c_port_report.md#构建) · [benchmark 复现与结果](docs/deepep_ascend_910c_port_report.md#性能复现与解读)
 
 **（中文介绍）**[DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend) 是面向华为昇腾 NPU 的高性能机器学习训练与推理通信库，提供 MoE dispatch/combine 的专家并行（EP）all-to-all，支持 FP8 dispatch 和延迟 epilogue。此外还提供流水线并行（PP）、面向上下文并行和数据并行（CP/DP）的 Bucket 集合通信，以及 Engram 远端内存访问等通信原语（开发中）。其公开 buffer API 与 NVIDIA 版 [DeepEP](https://github.com/deepseek-ai/DeepEP) 对齐。Ascend C 内核使用 HCOMM、UBMEM 和 URMA 完成通信，并通过 [DeepJIT](https://github.com/deepseek-ai/DeepJIT) 在运行时编译。
 
@@ -20,6 +22,8 @@ The following runs use 16,384 tokens/rank capacity, hidden size 7168, top-6 rout
 
 Bandwidth ranges cover all ranks, using timings that include issue and drain but exclude final epilogues. Sustained dispatch reaches roughly 90–95% of the physical payload bandwidth limit for EP sizes up to 32. Larger EP sizes and combine remain under optimization; combine has additional local reduction overhead and HBM contention with URMA. Huawei firmware improvements are also planned to reduce this contention.
 
+[910C 八卡对照](docs/a3_sgl_benchmark.md)覆盖不同 token 数和路由倾斜。[跨节点 EP16 至 EP128 复测](docs/a3_window_benchmark.md)对比优化后的 HCCL、可选的 SGL 窗口后端与 SGL Normal。910C 两个方向均用 BF16，统计完整调用延迟和逻辑带宽，与上方 950DT 的计时和字节口径不同。
+
 ## Quick start
 
 ### Requirements
@@ -31,9 +35,19 @@ Bandwidth ranges cover all ranks, using timings that include issue and drain but
 - Python 3.10 or newer, a matching PyTorch/`torch_npu` installation, and NumPy for the tests.
 - A C++20 compiler and standard library supporting `std::format`.
 
-The validated stack is Ascend 950DT, CANN 9.2.0, Python 3.12, PyTorch 2.13.0+cpu and torch_npu 2.13.0rc1, with the PoC HDK configuration described below. Kernel support on other Ascend generations or CANN versions has not been established by these measurements.
+The performance stack above is Ascend 950DT, CANN 9.2.0, Python 3.12, PyTorch 2.13.0+cpu and torch_npu 2.13.0rc1, with the PoC HDK configuration described below.
 
 Installation builds the host extension; device kernels are compiled on first use. Keep the CANN toolkit and Bisheng available at runtime. Set `ASCEND_HOME_PATH` to the active CANN installation, or use `ASCEND_TOOLKIT_HOME`.
+
+### Ascend 910C (A3) expert parallelism
+
+Set `DEEP_EP_PORT_A3=hccl` before importing `deep_ep` to use the BF16 HCCL AlltoAllV correctness backend. It supports expanded dispatch/combine, cached dispatch, reverse communication, expert weight prefetch and redundant-expert FP32 gradient reduction. Set `DEEP_EP_PORT_A3=fused` to use the single-node SHMEM and Ascend C data plane. The fused backend falls back collectively to HCCL when a route exceeds its symmetric workspace capacity.
+
+For full BF16 batches on an A3 HCCS superpod, the optional [window backend](docs/a3_window_benchmark.md) reuses SGL Normal operators with the local EPHandle and cached dispatch API. It requires a separate SGL native extension and a dedicated HCCL process group.
+
+Build against CANN 9.1 with `DEEP_EP_PORT_CANN91=1`. For the fused backend, also set `DEEP_EP_A3_SHMEM_ROOT` to the matching A3 SHMEM installation during build and execution. The full deployment, correctness and benchmark procedure is documented in [the 910C adaptation and validation guide](docs/deepep_ascend_910c_port_report.md).
+
+The validated A3 scope is BF16 expert parallelism. FP8, cross-node SHMEM, PP, Bucket and Engram require separate adaptation.
 
 ### Recommended HDK and firmware
 
@@ -46,8 +60,8 @@ The performance results in this README were collected using a PoC HDK supplied t
 Activate the CANN environment and install the matching PyTorch/`torch_npu` packages first, then:
 
 ```bash
-git clone https://github.com/deepseek-ai/DeepEP-Ascend.git
-cd DeepEP-Ascend
+git clone https://github.com/jianzhnie/DeepEP-Ascend-A3.git
+cd DeepEP-Ascend-A3
 
 # Fetch the required DeepJIT submodule over HTTPS.
 git submodule update --init --recursive third-party/deep_jit
