@@ -37,6 +37,20 @@ def test_a3_fused_layout():
         assert expanded == expected_expanded
 
 
+def _assert_device_layout_matches_host(buffer, routes, num_experts, alignment):
+    expected = buffer._build_dispatch_layout_host(routes, num_experts, alignment)
+    actual = buffer._build_dispatch_layout_device(routes, num_experts, alignment)
+    if expected is None:
+        assert actual is None
+        return
+    assert actual is not None
+    assert actual.expanded_rows == expected.expanded_rows
+    assert actual.expected_rows == expected.expected_rows
+    assert actual.aligned_counts == expected.aligned_counts
+    for field in ('plan', 'tokens', 'weight_indices', 'expert_counts', 'expert_ends', 'remote_slots'):
+        assert torch.equal(getattr(actual, field), getattr(expected, field)), field
+
+
 class _CPUEvent:
     def current_stream_wait(self):
         pass
@@ -88,6 +102,12 @@ def _test_group(buffer_class, group, device):
     x = torch.full((2, hidden), rank + 1, dtype=torch.bfloat16, device=device)
     routes = torch.tensor([[2, -1], [3, 2]] if rank == 0 else [[-1, -1], [-1, -1]],
                           dtype=torch.int64, device=device)
+    if fused:
+        noncontiguous = torch.tensor([[2, 3, -1], [2, 1, 4]], dtype=torch.int32, device=device).T
+        for candidate, aligned in ((routes, alignment), (routes[:0], 1),
+                                   (noncontiguous if rank else routes[:0], 3),
+                                   (routes, buffer.num_expanded_max + 1)):
+            _assert_device_layout_matches_host(buffer, candidate, 4, aligned)
     weights = torch.tensor([[1.0, 0.0], [2.0, 3.0]] if rank == 0 else [[0.0, 0.0], [0.0, 0.0]],
                            device=device)
     stats = torch.zeros(2, dtype=torch.int32, device=device)
@@ -98,6 +118,59 @@ def _test_group(buffer_class, group, device):
     assert handle.num_recv_tokens == 2 * rank
     assert stats.tolist() == ([2, 1] if rank else [0, 0])
     assert handle.num_expanded_tokens == 8 * rank
+    if fused:
+        layout = handle._a3_shmem_layout
+        # Rank 0 receives no rows and still sees rank 1's need for padding.
+        assert layout.group_has_padding
+        rec = buffer.records[:layout.expanded_rows]
+        metadata, psum_rank = buffer._dispatch_metadata_device(rec, layout, routes.size(1), alignment)
+        assert torch.equal(metadata, handle.recv_src_metadata)
+        assert torch.equal(psum_rank, handle.psum_num_recv_tokens_per_rank)
+        if rank:
+            # Preserve the total count, but duplicate one source slot or let
+            # the slot cross a token boundary. Neither record can be accepted.
+            for bad_slot in (0, routes.size(1)):
+                bad = rec.clone()
+                bad[1, 0] = bad[0, 0]
+                bad[1, 1] = bad_slot
+                assert buffer._dispatch_metadata_device(bad, layout, routes.size(1), alignment) is None
+                valid_rows = buffer._dispatch_rows(bad, layout.expected_rows)
+                with pytest.raises(RuntimeError, match='source record'):
+                    buffer._dispatch_metadata(bad, valid_rows, routes.size(1))
+        with patch.object(buffer, '_can_decode_on_device', return_value=False):
+            padded_ref, _, padded_weights, padded_ref_handle, _ = buffer.dispatch(
+                x, routes.clone(), weights, **options)
+        assert torch.equal(expanded, padded_ref)
+        assert torch.equal(received_weights, padded_weights)
+        assert torch.equal(handle.recv_src_metadata, padded_ref_handle.recv_src_metadata)
+
+        dense_options = dict(options, expert_alignment=None)
+        dense, _, dense_weights, dense_handle, _ = buffer.dispatch(x, routes, weights, **dense_options)
+        with patch.object(buffer, '_can_decode_on_device', return_value=False):
+            ref, _, ref_weights, ref_handle, _ = buffer.dispatch(
+                x.T.contiguous().T, routes.clone(), weights.T.contiguous().T, **dense_options)
+        assert torch.equal(dense, ref)
+        assert torch.equal(dense_weights, ref_weights)
+        assert torch.equal(dense_handle.recv_src_metadata, ref_handle.recv_src_metadata)
+        assert dense_handle.num_recv_tokens == ref_handle.num_recv_tokens
+        assert torch.equal(dense_handle.psum_num_recv_tokens_per_rank,
+                           ref_handle.psum_num_recv_tokens_per_rank)
+        _, _, _, padded_handle, _ = buffer.dispatch(x, routes.clone(), weights,
+                                                     do_cpu_sync=False, **dense_options)
+        assert padded_handle.num_recv_tokens == buffer.table_rows
+        valid_tokens = dense_handle.num_recv_tokens
+        assert torch.equal(padded_handle.recv_src_metadata[:valid_tokens], dense_handle.recv_src_metadata)
+        assert torch.all(padded_handle.recv_src_metadata[valid_tokens:] == -1)
+
+        # Alignment 1 normally enqueues the device plan before the host reads
+        # its header. An overflowing plan still falls back on every rank.
+        with patch.object(buffer, 'num_expanded_max', 1):
+            overflow, _, _, overflow_handle, _ = buffer.dispatch(x, routes.clone(), weights, **dense_options)
+        assert hasattr(overflow_handle, '_a3_hccl_plan')
+        recovered, _, _, recovered_handle, _ = buffer.dispatch(x, routes.clone(), weights, **dense_options)
+        assert hasattr(recovered_handle, '_a3_shmem_layout')
+        assert torch.equal(overflow, dense)
+        assert torch.equal(recovered, dense)
 
     replay_stats = torch.zeros_like(stats)
     replay = buffer.dispatch(x * 2, topk_weights=weights * 2, handle=handle, do_expand=True,
@@ -118,6 +191,31 @@ def _test_group(buffer_class, group, device):
     assert torch.equal(expanded, saved)
     assert torch.equal(replay_x, saved * 2)
     assert torch.equal(replay_weights, received_weights * 2)
+
+    # Owner-side gates differ from the returned expert weights. The masked
+    # gate is NaN, and valid gains exercise FP32 products before BF16 rounding.
+    gates = torch.tensor([[0.33337, float('nan')], [-0.27178, 0.70123]],
+                         dtype=torch.float32, device=device).T.contiguous().T
+    factors = torch.arange(1, expanded.size(0) + 1, dtype=torch.int32, device=device).bfloat16()
+    expert_rows = expanded * factors[:, None]
+    weighted_pending = buffer.combine(expert_rows, handle, received_weights, routing_weights=gates,
+                                      async_with_compute_stream=True, defer_epilogue=True)
+    weighted_fp32, _, _ = buffer.combine(expert_rows, handle, routing_weights=gates, use_fp32_output=True)
+    expected_weighted = torch.zeros_like(x, dtype=torch.float32)
+    if rank == 0:
+        expected_weighted[0] = gates[0, 0]
+        expected_weighted[1] = 5 * gates[1, 0] + 2 * gates[1, 1]
+    if device.type == 'npu':
+        with torch.npu.stream(stream):
+            weighted, returned = weighted_pending.wait()
+            weighted_done = buffer.capture()
+        weighted_done.current_stream_wait()
+    else:
+        weighted, returned = weighted_pending.wait()
+    assert torch.equal(weighted, expected_weighted.bfloat16())
+    assert torch.equal(weighted_fp32, expected_weighted)
+    assert torch.equal(returned, weights)
+
     third_x, _, _, _, _ = buffer.dispatch(x * 3, handle=handle, do_expand=True)
     assert torch.equal(third_x, saved * 3)
     assert torch.equal(replay_x, saved * 2)

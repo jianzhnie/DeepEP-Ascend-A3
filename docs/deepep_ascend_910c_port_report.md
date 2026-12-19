@@ -7,9 +7,10 @@
 | 场景 | 设置 | 数据路径 |
 | --- | --- | --- |
 | 首次部署、参考对拍和排错 | `DEEP_EP_PORT_A3=hccl`，别名 `1` | HCCL AlltoAllV 传输不等分片，PyTorch 负责布局和归约 |
+| 同一超节点上的 EP16 至 EP128 大批量通信 | `DEEP_EP_PORT_A3=window` | [SGL 设备窗口与 HCCL 混合路径](a3_window_benchmark.md)，需要匹配的 SGL 原生扩展和独立通信组 |
 | 单机通信优化 | `DEEP_EP_PORT_A3=fused`，别名 `shmem` | Ascend C AIV 通过 MTE 写入对端 expanded 槽位，满足条件时用 AIV 归约 |
 
-BF16 专家并行支持 expanded dispatch、combine、Cached Dispatch 和反向通信。两个后端都通过 HCCL 完成专家权重预取和冗余专家 FP32 梯度归约。HCCL 可用于跨节点 EP，SHMEM 用于单节点 EP。FP8、PP、Bucket 和 Engram 需要单独适配。 [A3 接口说明](../README.md#ascend-910c-a3-expert-parallelism)
+BF16 专家并行支持 expanded dispatch、combine、Cached Dispatch 和反向通信。这些后端都通过 HCCL 完成专家权重预取和冗余专家 FP32 梯度归约。HCCL 可用于跨节点 EP，SHMEM 用于单节点 EP。FP8、PP、Bucket 和 Engram 需要单独适配。 [A3 接口说明](../README.md#ascend-910c-a3-expert-parallelism)
 
 910C 的实测卡间链路为 HCCS/SIO。A5 原生 EP 路径依赖 UBMEM、UBC_CTP/URMA 和对应的 SIMT 能力。A3 在 `deep_ep.EPBuffer` 下选择独立的数据路径。 [HCCL 实现](../deep_ep/buffers/ep_a3.py) · [SHMEM 实现](../deep_ep/buffers/ep_a3_fused.py)
 
@@ -189,6 +190,8 @@ SHMEM 各场景独立启动进程。8192 token、目标倾斜 2 的场景使用 
 
 ### README 性能规格的 910C 复测
 
+本节保留原有 A3 测试口径。当前工作区与 SGL 的同机、同路由 BF16 对照使用每 rank 16,384 个有效 token，另见[大容量规格复测](sgl_vs_deepep_ascend_a3.md#7-readme-大容量规格复测)。
+
 下列命令沿用 README 的 EP8 形状，容量 16,384 token/rank、hidden 7168、top-k 6、256 个专家、alignment 128、无偏置，每 rank 预热 10 次并测量 50 次。按当前 A3 后端使用 BF16 dispatch 和 combine。SHMEM 使用 910C 的 48 个 AIV 和单机链路。
 
 ```bash
@@ -223,6 +226,8 @@ python -m torch.distributed.run --nnodes="$NNODES" --nproc-per-node=8 \
 ```
 
 使用 `torchrun` 时，每节点进程数由 `--nproc-per-node` 指定，专家划分、路由统计和计时汇总均使用全局进程组大小。扩展测试与单机容量测试采用同一计时口径。
+
+下表保留此前的 HCCL 验证结果。行重排优化后各规模的同口径对照见[跨节点复测报告](a3_window_benchmark.md)。
 
 五档 HCCL 复测均通过全 rank 逐位对拍。下表为 BF16 逻辑带宽，括号内为端到端延迟的均值 / P95。EP128 首轮有一张卡在分配参考张量时显存不足，换入空闲节点后按原规格重跑通过。
 

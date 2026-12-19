@@ -22,6 +22,8 @@ The following runs use 16,384 tokens/rank capacity, hidden size 7168, top-6 rout
 
 Bandwidth ranges cover all ranks, using timings that include issue and drain but exclude final epilogues. Sustained dispatch reaches roughly 90–95% of the physical payload bandwidth limit for EP sizes up to 32. Larger EP sizes and combine remain under optimization; combine has additional local reduction overhead and HBM contention with URMA. Huawei firmware improvements are also planned to reduce this contention.
 
+[910C 八卡对照](docs/a3_sgl_benchmark.md)覆盖不同 token 数和路由倾斜。[跨节点 EP16 至 EP128 复测](docs/a3_window_benchmark.md)对比优化后的 HCCL、可选的 SGL 窗口后端与 SGL Normal。910C 两个方向均用 BF16，统计完整调用延迟和逻辑带宽，与上方 950DT 的计时和字节口径不同。
+
 ## Quick start
 
 ### Requirements
@@ -40,6 +42,8 @@ Installation builds the host extension; device kernels are compiled on first use
 ### Ascend 910C (A3) expert parallelism
 
 Set `DEEP_EP_PORT_A3=hccl` before importing `deep_ep` to use the BF16 HCCL AlltoAllV correctness backend. It supports expanded dispatch/combine, cached dispatch, reverse communication, expert weight prefetch and redundant-expert FP32 gradient reduction. Set `DEEP_EP_PORT_A3=fused` to use the single-node SHMEM and Ascend C data plane. The fused backend falls back collectively to HCCL when a route exceeds its symmetric workspace capacity.
+
+For full BF16 batches on an A3 HCCS superpod, the optional [window backend](docs/a3_window_benchmark.md) reuses SGL Normal operators with the local EPHandle and cached dispatch API. It requires a separate SGL native extension and a dedicated HCCL process group.
 
 Build against CANN 9.1 with `DEEP_EP_PORT_CANN91=1`. For the fused backend, also set `DEEP_EP_A3_SHMEM_ROOT` to the matching A3 SHMEM installation during build and execution. The full deployment, correctness and benchmark procedure is documented in [the 910C adaptation and validation guide](docs/deepep_ascend_910c_port_report.md).
 

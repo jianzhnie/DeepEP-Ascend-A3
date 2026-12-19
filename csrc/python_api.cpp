@@ -11,6 +11,8 @@
 #include "buffers/ep.hpp"
 #include "buffers/pp.hpp"
 #include "comm/api.hpp"
+#else
+#include "kernels/a3/window_receive.hpp"
 #endif
 #include "runtime/jit.hpp"
 #include "utils/event.hpp"
@@ -30,7 +32,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     config::register_apis(m);
     m.attr("topk_idx_t") = py::cast(torch::kInt64);
 
+#ifdef DEEP_EP_PORT_CANN91
+    m.attr("a3_window_max_routes") = a3::window_receive::kMaxRoutes;
+    m.def("a3_window_receive", &a3::launch_window_receive);
+    // SGL also registers deep_ep::EventHandle, with a different implementation.
+    py::class_<EventHandle>(m, "EventHandle", py::module_local())
+#else
     py::class_<EventHandle>(m, "EventHandle")
+#endif
         .def(py::init<>())
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 

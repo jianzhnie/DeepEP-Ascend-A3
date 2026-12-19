@@ -44,6 +44,8 @@ from .utils.testing import KernelProfile, bench_msprof
 _ep_backend = os.environ.get('DEEP_EP_PORT_A3', '').strip().lower()
 if _ep_backend in ('fused', 'shmem'):
     from .buffers.ep_a3_fused import EPBufferA3Fused as EPBuffer
+elif _ep_backend == 'window':
+    from .buffers.ep_a3_window import EPBufferA3Window as EPBuffer
 elif _ep_backend in ('1', 'hccl'):
     from .buffers.ep_a3 import EPBufferA3 as EPBuffer
 elif _ep_backend in ('', '0'):
@@ -54,6 +56,6 @@ elif _ep_backend in ('', '0'):
             'DEEP_EP_PORT_A3=hccl or DEEP_EP_PORT_A3=fused before importing deep_ep')
     from .buffers.ep import EPBuffer
 else:
-    raise ValueError('DEEP_EP_PORT_A3 must be 0, 1, hccl, shmem, or fused')
+    raise ValueError('DEEP_EP_PORT_A3 must be 0, 1, hccl, window, shmem, or fused')
 
 __version__ = '1.1.0'

@@ -1,5 +1,6 @@
 """HCCL AlltoAllV expert-parallel backend for Ascend 910C (A3)."""
 
+from dataclasses import dataclass
 from math import prod
 from typing import Optional, Sequence, Tuple, Union
 
@@ -47,8 +48,39 @@ class _AllToAll:
         return output
 
 
+@dataclass(frozen=True)
+class _HcclPlan:
+    exchange: _AllToAll
+    send_pairs: torch.Tensor
+    recv_slots: torch.Tensor
+    # Dense layouts are permutations. Read in final order instead of scattering
+    # a full activation matrix with ScatterUpdate on every call.
+    dispatch_order: Optional[torch.Tensor]
+    combine_order: Optional[torch.Tensor]
+
+    def record_stream(self, *, reverse):
+        # Cached indices can outlive the handle on a different stream.
+        if self.send_pairs.device.type == 'npu':
+            stream = torch.npu.current_stream()
+            order = self.combine_order if reverse else self.dispatch_order
+            for tensor in (self.send_pairs, self.recv_slots, order):
+                if tensor is not None and tensor.numel():
+                    tensor.record_stream(stream)
+
+    @staticmethod
+    def restore(rows, order, slots, size):
+        if order is not None:
+            return rows.index_select(0, order)
+        out = rows.new_zeros((size, *rows.shape[1:]))
+        if slots.numel():
+            out.index_copy_(0, slots, rows)
+        return out
+
+
 class EPBufferA3(BufferBase):
     """A3 BF16 expanded dispatch, combine, and load-balancing collectives."""
+
+    _prepare_window = None
 
     def __init__(self,
                  group: dist.ProcessGroup,
@@ -292,6 +324,21 @@ class EPBufferA3(BufferBase):
             result.add_(data[:, i, :])
         return result if use_fp32_output else result.to(data.dtype)
 
+    @staticmethod
+    def _check_routing_weights(weights, topk_idx):
+        if weights is not None and (weights.shape != topk_idx.shape or weights.dtype != torch.float32
+                                    or weights.device != topk_idx.device):
+            raise ValueError('Expected FP32 routing_weights matching the original routing tensor')
+
+    @staticmethod
+    def _weighted_reduce(y, routes, weights, num_experts, bias, use_fp32_output):
+        """Apply owner-side gate weights in FP32, accumulating in original slot order."""
+        valid = (routes >= 0) & (routes < num_experts)
+        products = y.float() * weights.unsqueeze(-1)
+        products.masked_fill_(~valid.unsqueeze(-1), 0.0)
+        combined = EPBufferA3._ordered_accumulate(products, bias, use_fp32_output=True)
+        return combined if use_fp32_output else combined.to(y.dtype)
+
     def dispatch(self,
                  x: torch.Tensor,
                  topk_idx: Optional[torch.Tensor] = None,
@@ -320,31 +367,50 @@ class EPBufferA3(BufferBase):
         self._check_dispatch_inputs(topk_idx, topk_weights, cumulative_local_expert_recv_stats,
                                     num_experts // self.num_ranks)
 
-        if handle is None:
-            handle = self._dispatch_layout(topk_idx, num_experts, tmax, alignment, num_sms, do_cpu_sync)
-        exchange, send_pairs, recv_slots = handle._a3_hccl_plan
-        num_topk = topk_idx.size(1)
-        received = exchange.exchange(x.index_select(0, send_pairs // num_topk))
-        received_weights = None
-        if topk_weights is not None:
-            received_weights = exchange.exchange(topk_weights.reshape(-1).index_select(0, send_pairs))
+        window = getattr(handle, '_a3_window', None)
+        if handle is None and self._prepare_window is not None:
+            window = self._prepare_window(x, topk_idx, num_experts, tmax, alignment)
+        if window is not None and x.size(1) == window.hidden:
+            received = window.dispatch(x, topk_weights)
+            if handle is None:
+                handle, received_weights = window.make_handle(topk_idx, topk_weights, num_sms, do_cpu_sync)
+                handle._a3_owner = self._handle_owner
+                handle._a3_window = window
+            else:
+                received_weights = window.exchange_weights(topk_weights)
+            plan = None
+        else:
+            if handle is None:
+                handle = self._dispatch_layout(topk_idx, num_experts, tmax, alignment, num_sms, do_cpu_sync)
+                plan = handle._a3_hccl_plan
+            else:
+                plan = self._hccl_plan(handle)
+                plan.record_stream(reverse=False)
+            received = plan.exchange.exchange(x.index_select(0, plan.send_pairs // topk_idx.size(1)))
+            received_weights = None
+            if topk_weights is not None:
+                received_weights = plan.exchange.exchange(topk_weights.reshape(-1).index_select(0, plan.send_pairs))
 
         def epilogue():
-            expanded = received.new_zeros((handle.num_expanded_tokens, received.size(1)))
-            if recv_slots.numel():
-                expanded.index_copy_(0, recv_slots, received)
-            weights = None
-            if received_weights is not None:
-                weights = received_weights.new_zeros(handle.num_expanded_tokens)
-                if recv_slots.numel():
-                    weights.index_copy_(0, recv_slots, received_weights)
+            expanded, weights = received, received_weights
+            if plan is not None:
+                expanded = plan.restore(received, plan.dispatch_order, plan.recv_slots, handle.num_expanded_tokens)
+                if weights is not None:
+                    weights = plan.restore(weights, plan.dispatch_order, plan.recv_slots, handle.num_expanded_tokens)
             if cumulative_local_expert_recv_stats is not None:
                 cumulative_local_expert_recv_stats.add_(handle.num_unaligned_recv_tokens_per_expert)
             return expanded, None, weights, handle
 
+        indices = () if plan is None else (plan.recv_slots, plan.dispatch_order)
         return self._finish(epilogue, async_with_compute_stream, defer_epilogue,
-                            (received, received_weights, recv_slots, cumulative_local_expert_recv_stats,
+                            (received, received_weights, *indices, cumulative_local_expert_recv_stats,
                              handle.num_unaligned_recv_tokens_per_expert))
+
+    @staticmethod
+    def _hccl_plan(handle):
+        if not hasattr(handle, '_a3_hccl_plan'):
+            handle._a3_hccl_plan = handle._a3_window.fallback_plan()
+        return handle._a3_hccl_plan
 
     def _dispatch_layout(self, topk_idx, num_experts, tmax, alignment, num_sms, do_cpu_sync):
         rank, ranks = self.rank_idx, self.num_ranks
@@ -381,11 +447,11 @@ class EPBufferA3(BufferBase):
         # Invert the expert sort so both directions reuse the communicator's row order.
         recv_slots = torch.empty_like(slots)
         if slots.numel():
-            recv_slots.index_copy_(0, recv_order, slots)
+            recv_slots[recv_order] = slots
 
         table = torch.full((ranks * tmax, num_topk), -1, dtype=torch.int64, device=device)
         if slots.numel():
-            table.view(-1).index_copy_(0, recv_meta[:, 0] * num_topk + recv_meta[:, 1], recv_slots)
+            table.view(-1)[recv_meta[:, 0] * num_topk + recv_meta[:, 1]] = recv_slots
         received_tokens = (table >= 0).any(dim=1).nonzero().flatten()
         token_slots = table.index_select(0, received_tokens)
         k = torch.arange(num_topk, device=device)
@@ -405,14 +471,20 @@ class EPBufferA3(BufferBase):
             first = torch.ones_like(token_peer, dtype=torch.bool)
             first[1:] = token_peer[1:] != token_peer[:-1]
             remote = first & (ordered_dest != rank)
-            dst_slots.view(-1).index_copy_(0, send_pairs[remote], slot[remote].to(torch.int32))
+            dst_slots.view(-1)[send_pairs[remote]] = slot[remote].to(torch.int32)
 
         handle = EPHandle(True, num_experts, alignment, tmax, num_sms, topk_idx,
                           num_recv_tokens, expanded_rows, counts_list, psum_rank,
                           torch.tensor(ends, dtype=torch.int32, device=device), counts.to(torch.int32),
                           metadata, dst_slots, dst_slots.clone())
         handle._a3_owner = self._handle_owner
-        handle._a3_hccl_plan = (exchange, send_pairs, recv_slots)
+        dispatch_order = recv_order if expanded_rows == recv_slots.numel() else None
+        combine_order = None
+        if send_pairs.numel() == num_tokens * num_topk:
+            combine_order = torch.empty_like(send_pairs)
+            if send_pairs.numel():
+                combine_order[send_pairs] = torch.arange(send_pairs.numel(), device=device)
+        handle._a3_hccl_plan = _HcclPlan(exchange, send_pairs, recv_slots, dispatch_order, combine_order)
         return handle
 
     def combine(self,
@@ -426,17 +498,32 @@ class EPBufferA3(BufferBase):
                 async_with_compute_stream: bool = False,
                 allocate_on_comm_stream: bool = False,
                 defer_epilogue: bool = False,
-                use_fp32_output: bool = False):
+                use_fp32_output: bool = False, *,
+                routing_weights: Optional[torch.Tensor] = None):
+        """Optionally weight unscaled expert rows using FP32 gates on the token owner.
+
+        ``routing_weights`` has the shape of ``handle.topk_idx``. ``topk_weights``
+        still carries the optional separate FP32 data sent back from expert rows.
+        """
         if num_qps:
             raise NotImplementedError('Explicit QP counts are unavailable on A3')
         self._wait(previous_event)
         self._check_handle(handle)
         self._check_combine_inputs(x, handle, topk_weights)
-        exchange, send_pairs, recv_slots = handle._a3_hccl_plan
-        exchange = exchange.reverse()
         topk_idx = handle.topk_idx
+        self._check_routing_weights(routing_weights, topk_idx)
         num_tokens, num_topk = topk_idx.shape
         hidden = x.size(1)
+        window = getattr(handle, '_a3_window', None)
+        direct = (routing_weights is not None and topk_weights is None and bias is None
+                  and not use_fp32_output and not defer_epilogue)
+        if window is not None and window.can_combine(x, direct):
+            output = window.combine(x[:handle.num_expanded_tokens], routing_weights)
+            return output, None, EventOverlap(self.capture() if async_with_compute_stream else None)
+        plan = self._hccl_plan(handle)
+        plan.record_stream(reverse=True)
+        exchange = plan.exchange.reverse()
+        send_pairs, recv_slots = plan.send_pairs, plan.recv_slots
         payload = exchange.exchange(x.index_select(0, recv_slots))
         received_weights = None
         if topk_weights is not None:
@@ -444,25 +531,25 @@ class EPBufferA3(BufferBase):
         bias_0, bias_1 = EPBuffer._unpack_bias(bias)
 
         def epilogue():
-            y = payload.new_zeros((num_tokens * num_topk, hidden))
-            if send_pairs.numel():
-                y.index_copy_(0, send_pairs, payload)
+            y = plan.restore(payload, plan.combine_order, send_pairs, num_tokens * num_topk)
             weights = None
             if received_weights is not None:
-                weights = received_weights.new_zeros(num_tokens * num_topk)
-                if send_pairs.numel():
-                    weights.index_copy_(0, send_pairs, received_weights)
+                weights = plan.restore(received_weights, plan.combine_order, send_pairs, num_tokens * num_topk)
                 weights = weights.view(num_tokens, num_topk)
             if not num_tokens:
                 dtype = torch.float32 if use_fp32_output else payload.dtype
                 return payload.new_empty((0, hidden), dtype=dtype), weights
             bias_sum = self._combine_bias(bias_0, bias_1)
+            y = y.view(num_tokens, num_topk, hidden)
+            if routing_weights is not None:
+                return self._weighted_reduce(y, topk_idx, routing_weights, handle.num_experts,
+                                             bias_sum, use_fp32_output), weights
             owners = handle.topk_idx // (handle.num_experts // self.num_ranks)
-            grouped = self._grouped_reduce(y.view(num_tokens, num_topk, hidden), owners)
+            grouped = self._grouped_reduce(y, owners)
             return self._ordered_accumulate(grouped, bias_sum, use_fp32_output), weights
 
         return self._finish(epilogue, async_with_compute_stream, defer_epilogue,
-                            (payload, received_weights, send_pairs, topk_idx, bias_0, bias_1))
+                            (payload, received_weights, send_pairs, plan.combine_order, topk_idx, bias_0, bias_1, routing_weights))
 
     @staticmethod
     def _check_combine_inputs(x, handle, weights):

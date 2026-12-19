@@ -2,7 +2,7 @@
 
 // Fused Ascend910_9392 (A3) data-plane kernel.
 //
-// The host builds a transfer plan; each core walks its slice and issues, per entry:
+// Each core walks its slice of the transfer plan and issues, per entry:
 //   * one SHMEM MTE put of payload rows from local GM into the destination PE's
 //     symmetric buffer, so the row lands directly in its final expanded slot;
 //   * an optional MTE put of routing records (dispatch) or FP32 weights (combine).
@@ -52,29 +52,30 @@ __global__ __aicore__ void a3_shmem_plan_impl(
         __gm__ uint8_t* meta_src,
         __gm__ uint8_t* sym_base,
         __gm__ const PlanEntry* plan,
-        const int32_t num_entries,
-        const uint64_t ffts_addr) {
+        __gm__ const int64_t* route_keys,
+        const int32_t row_bytes,
+        const int32_t topk,
+        const int32_t global_token_start,
+        int32_t num_entries,
+        const uint64_t ffts_addr,
+        __gm__ const int64_t* route_header,
+        const int64_t max_expanded) {
+    if (route_header != nullptr) {
+        // Every rank skips early puts if any receiver needs a payload clear,
+        // or if the group exceeds SHMEM capacity and must fall back to HCCL.
+        const int64_t used = route_header[4];
+        if (route_header[0] > max_expanded || route_header[5] != 0 || used <= 0 || used > num_entries)
+            return;
+        num_entries = static_cast<int32_t>(used);
+    }
     // A2/A3 shmem device code needs the FFTS/sync base configured by the kernel
     // itself; the host passes the value from libshmem's `util_get_ffts_config()`.
     util_set_ffts_config(ffts_addr);
     const auto core = static_cast<int32_t>(AscendC::GetBlockIdx());
     const auto num_cores = static_cast<int32_t>(AscendC::GetBlockNum());
     const auto my_rank = aclshmem_my_pe();
-    // Remote puts are non-blocking, so the local (synchronous) copies must not share
-    // their UB staging: reusing it would overwrite a row while its put is still in
-    // flight, which showed up as a handful of corrupted rows per dispatch.
-    // Non-blocking puts keep their source staged in UB until they complete, so a
-    // single staging buffer per purpose is reused by the next iteration before the
-    // previous put has drained: with many entries per core that corrupts the payload
-    // and records (it looked like "half the rows are missing" at 8 ranks, while 2
-    // ranks - 1-2 entries per core - were perfect). Ping-pong every buffer instead.
-    // Staging pool sized so that a slot is reused only after the matching drain:
-    // `kNumSlots` in-flight puts, then one `aclshmem_quiet()` (see the loop). A
-    // single staging buffer per purpose cannot work - a non-blocking put owns its
-    // UB source until it completes - and draining after every entry serializes the
-    // whole pipeline (that was the 55 ms dispatch).
-    // Opt-in wider chunks: fewer slots keep the staging pool within DAV-2201 UB.
-    // The host planner reads the same -D flag from DEEP_EP_A3_BISHENG_FLAGS.
+    // Nonblocking puts own their UB sources until quiet(). Keep local
+    // copies in separate slots, and drain before reusing remote staging.
 #ifndef DEEP_EP_A3_LARGE_PUT
 #define DEEP_EP_A3_LARGE_PUT 0
 #endif
@@ -89,11 +90,7 @@ __global__ __aicore__ void a3_shmem_plan_impl(
     __ubuf__ uint8_t* ub_local = ub_record_base + kNumSlots * kUbRecordSlotBytes;
     __ubuf__ uint8_t* ub_record_local = ub_local + kUbSlotBytes;
 
-    // Contiguous block per core, not round-robin: the plan is ordered by destination
-    // rank, so a block gives each core one (or two) peers to serve. Round-robin had
-    // every core interleaving writes to all seven peers, which is where the 3x
-    // slowdown under 8-rank concurrency came from (single-rank kernel: 12.5 ms,
-    // concurrent: ~40 ms).
+    // Consecutive entries usually target the same peer.
     const int32_t block = (num_entries + num_cores - 1) / num_cores;
     const int32_t begin = core * block;
     const int32_t end = (begin + block < num_entries) ? (begin + block) : num_entries;
@@ -104,23 +101,24 @@ __global__ __aicore__ void a3_shmem_plan_impl(
         const auto ub_slot = (i - begin) % kNumSlots;
         __ubuf__ uint8_t* ub_put = ub_put_base + ub_slot * kUbSlotBytes;
         __ubuf__ uint8_t* ub_record = ub_record_base + ub_slot * kUbRecordSlotBytes;
-        // Rotate the pipeline sync id: reusing one id makes each put wait for the
-        // previous one on that id, which serializes the transfers (measured: 55 ms
-        // for a payload the link moves in ~4 ms).
-        const uint32_t sync_id = EVENT_ID0 + (ub_slot % 4);
+        const uint32_t sync_id = EVENT_ID0 + ub_slot;
         // Consecutive rows in one dispatch segment can share a transfer.
         const auto payload_bytes = plan[i].payload_bytes;
         const auto record_num_bytes = plan[i].record_bytes;
+        constexpr int32_t kDispatchRecordWords = 3;
+        constexpr int32_t kDispatchRecordBytes = kDispatchRecordWords * sizeof(int32_t);
+        const auto first_route = plan[i].src_record_offset / kDispatchRecordBytes;
         if (plan[i].dst_offset_bytes >= 0 and payload_bytes > 0) {
-            // Stage into UB and put *from UB* - the form MoonEP's proven-fast kernel
-            // uses (`DispatchIssueShmemUbPut`). The GM-sourced staged 7-arg form used
-            // before is the slow path here (~10 GB/s even with 80 KB transfers).
-            // Remote puts are non-blocking, so the local (synchronous) copy must not
-            // reuse their staging - doing so clobbers a row while its put is in flight
-            // (and faulted the device in the cached-dispatch path).
             __ubuf__ uint8_t* ub_stage = is_local ? ub_local : ub_put;
-            asc_copy_gm2ub_align_sync(ub_stage, x + plan[i].src_offset_bytes,
-                                      static_cast<uint32_t>(payload_bytes));
+            if (row_bytes == 0) {
+                asc_copy_gm2ub_align_sync(ub_stage, x + plan[i].src_offset_bytes,
+                                          static_cast<uint32_t>(payload_bytes));
+            } else {
+                for (int32_t offset = 0; offset < payload_bytes; offset += row_bytes) {
+                    const auto token = route_keys[first_route + offset / row_bytes] / topk;
+                    asc_copy_gm2ub_align_sync(ub_stage + offset, x + token * row_bytes, row_bytes);
+                }
+            }
             if (is_local) {
                 asc_copy_ub2gm_align_sync(sym_base + plan[i].dst_offset_bytes, ub_stage,
                                           static_cast<uint32_t>(payload_bytes));
@@ -130,7 +128,29 @@ __global__ __aicore__ void a3_shmem_plan_impl(
             }
         }
         if (plan[i].record_dst_offset >= 0 and record_num_bytes > 0) {
-            if (is_local) {
+            if (route_keys != nullptr) {
+                // SGL CamMoeDispatchNormal::FillTriple builds metadata in the
+                // send kernel. EPBuffer packs rank and token into a global ID
+                // and carries the unmodified FP32 weight bits in the third word.
+                auto* record_base = is_local ? ub_record_local : ub_record;
+                auto* words = reinterpret_cast<__ubuf__ int32_t*>(record_base);
+                const auto* weights = reinterpret_cast<__gm__ const int32_t*>(meta_src);
+                for (int32_t row = 0; row < record_num_bytes / kDispatchRecordBytes; ++row) {
+                    const auto key = route_keys[first_route + row];
+                    words[row * kDispatchRecordWords] = global_token_start + key / topk;
+                    words[row * kDispatchRecordWords + 1] = key % topk;
+                    words[row * kDispatchRecordWords + 2] = weights != nullptr ? weights[key] : 0;
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID7);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID7);
+                if (is_local) {
+                    asc_copy_ub2gm_align_sync(sym_base + plan[i].record_dst_offset, record_base,
+                                              static_cast<uint32_t>(record_num_bytes));
+                } else {
+                    aclshmemx_mte_put_nbi(sym_base + plan[i].record_dst_offset, record_base,
+                                          static_cast<uint32_t>(record_num_bytes), dst_rank, sync_id);
+                }
+            } else if (is_local) {
                 asc_copy_gm2ub_align_sync(ub_record_local, meta_src + plan[i].src_record_offset,
                                           static_cast<uint32_t>(record_num_bytes));
                 asc_copy_ub2gm_align_sync(sym_base + plan[i].record_dst_offset, ub_record_local,
